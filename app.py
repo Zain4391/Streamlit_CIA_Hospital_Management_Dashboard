@@ -2,10 +2,11 @@ import streamlit as st
 import sqlite3
 import hashlib
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
 from cryptography.fernet import Fernet
 import random
 import string
+import altair as alt
 
 # Page configuration
 st.set_page_config(
@@ -113,6 +114,244 @@ def anonymize_diagnosis(diagnosis):
         return diagnosis[:3] + "*" * (len(diagnosis) - 3)
     return "***"
 
+# Encryption Functions
+def get_encryption_key():
+    """Retrieve active encryption key from database"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT encryption_key FROM encryption_keys WHERE is_active = 1 ORDER BY key_id DESC LIMIT 1')
+        result = cursor.fetchone()
+        conn.close()
+        if result:
+            return result[0].encode('utf-8')
+        return None
+    except Exception as e:
+        st.error(f"Error retrieving encryption key: {e}")
+        return None
+
+def encrypt_data(data):
+    """Encrypt data using Fernet"""
+    try:
+        key = get_encryption_key()
+        if key:
+            f = Fernet(key)
+            return f.encrypt(data.encode()).decode('utf-8')
+        return None
+    except Exception as e:
+        st.error(f"Encryption error: {e}")
+        return None
+
+def decrypt_data(encrypted_data):
+    """Decrypt data using Fernet"""
+    try:
+        if not encrypted_data:
+            return None
+        key = get_encryption_key()
+        if key:
+            f = Fernet(key)
+            return f.decrypt(encrypted_data.encode()).decode('utf-8')
+        return None
+    except Exception as e:
+        st.error(f"Decryption error: {e}")
+        return None
+
+# Data Retention Functions
+def get_retention_settings():
+    """Get current retention policy settings"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT retention_days, auto_anonymize, auto_delete FROM retention_settings ORDER BY setting_id DESC LIMIT 1')
+        result = cursor.fetchone()
+        conn.close()
+        if result:
+            return {'retention_days': result[0], 'auto_anonymize': result[1], 'auto_delete': result[2]}
+        return {'retention_days': 365, 'auto_anonymize': 1, 'auto_delete': 0}
+    except Exception as e:
+        st.error(f"Error retrieving retention settings: {e}")
+        return {'retention_days': 365, 'auto_anonymize': 1, 'auto_delete': 0}
+
+def update_retention_settings(retention_days, auto_anonymize, auto_delete):
+    """Update retention policy settings"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            UPDATE retention_settings 
+            SET retention_days = ?, auto_anonymize = ?, auto_delete = ?, last_updated = ?
+        ''', (retention_days, auto_anonymize, auto_delete, datetime.now()))
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        st.error(f"Error updating retention settings: {e}")
+        return False
+
+def apply_retention_policy():
+    """Apply retention policy to old records"""
+    try:
+        settings = get_retention_settings()
+        retention_days = settings['retention_days']
+        auto_anonymize = settings['auto_anonymize']
+        auto_delete = settings['auto_delete']
+        
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Calculate cutoff date
+        cutoff_date = datetime.now() - timedelta(days=retention_days)
+        
+        if auto_delete:
+            # Delete old records
+            cursor.execute('''
+                DELETE FROM patients 
+                WHERE date_added < ?
+            ''', (cutoff_date,))
+            deleted_count = cursor.rowcount
+            
+            conn.commit()
+            conn.close()
+            return {'action': 'deleted', 'count': deleted_count}
+            
+        elif auto_anonymize:
+            # Anonymize old records that aren't already anonymized
+            cursor.execute('''
+                SELECT patient_id, name, contact, diagnosis 
+                FROM patients 
+                WHERE date_added < ? AND is_anonymized = 0
+            ''', (cutoff_date,))
+            
+            old_patients = cursor.fetchall()
+            count = 0
+            
+            for patient in old_patients:
+                patient_id = patient[0]
+                name = patient[1]
+                contact = patient[2]
+                diagnosis = patient[3]
+                
+                anon_name = anonymize_name(name, patient_id)
+                anon_contact = anonymize_contact(contact)
+                anon_diagnosis = anonymize_diagnosis(diagnosis)
+                
+                cursor.execute('''
+                    UPDATE patients 
+                    SET anonymized_name = ?,
+                        anonymized_contact = ?,
+                        anonymized_diagnosis = ?,
+                        is_anonymized = 1,
+                        last_modified = ?
+                    WHERE patient_id = ?
+                ''', (anon_name, anon_contact, anon_diagnosis, datetime.now(), patient_id))
+                count += 1
+            
+            conn.commit()
+            conn.close()
+            return {'action': 'anonymized', 'count': count}
+        
+        conn.close()
+        return {'action': 'none', 'count': 0}
+        
+    except Exception as e:
+        st.error(f"Error applying retention policy: {e}")
+        return {'action': 'error', 'count': 0}
+
+# Consent Management Functions
+def check_user_consent(user_id):
+    """Check if user has given consent"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute('SELECT consent_given FROM user_consent WHERE user_id = ? ORDER BY consent_id DESC LIMIT 1', (user_id,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if result and result[0] == 1:
+            return True
+        return False
+    except Exception as e:
+        st.error(f"Error checking consent: {e}")
+        return False
+
+def record_user_consent(user_id, consent_given):
+    """Record user consent decision"""
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        consent_text = """
+        I consent to the collection, processing, and storage of my personal data 
+        in accordance with GDPR regulations. I understand that:
+        - My data will be used solely for hospital management purposes
+        - My data will be protected using encryption and access controls
+        - I can request data deletion or modification at any time
+        - My data may be anonymized after the retention period
+        - All access to my data is logged for security purposes
+        """
+        
+        cursor.execute('''
+            INSERT INTO user_consent (user_id, consent_given, consent_timestamp, consent_text)
+            VALUES (?, ?, ?, ?)
+        ''', (user_id, consent_given, datetime.now(), consent_text))
+        
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        st.error(f"Error recording consent: {e}")
+        return False
+
+def show_consent_banner():
+    """Display GDPR consent banner"""
+    st.markdown("""
+        <div style='background: linear-gradient(135deg, #1e3a8a 0%, #1e40af 100%); 
+                    padding: 25px; border-radius: 15px; border: 2px solid #3b82f6;
+                    box-shadow: 0 8px 16px rgba(0,0,0,0.3); margin: 20px 0;'>
+            <h2 style='color: #e2e8f0; margin-bottom: 15px;'>🔒 GDPR Data Consent Required</h2>
+            <p style='color: #e2e8f0; font-size: 16px; line-height: 1.6;'>
+                Before proceeding, we need your consent to process your personal data in accordance with GDPR regulations.
+            </p>
+            <div style='background: rgba(15, 23, 42, 0.6); padding: 15px; border-radius: 10px; margin: 15px 0;'>
+                <p style='color: #bfdbfe; margin: 5px 0;'><strong>✓</strong> Your data will be encrypted and securely stored</p>
+                <p style='color: #bfdbfe; margin: 5px 0;'><strong>✓</strong> Access is logged and monitored</p>
+                <p style='color: #bfdbfe; margin: 5px 0;'><strong>✓</strong> Data retention policies are enforced</p>
+                <p style='color: #bfdbfe; margin: 5px 0;'><strong>✓</strong> You can request data deletion at any time</p>
+                <p style='color: #bfdbfe; margin: 5px 0;'><strong>✓</strong> Data may be anonymized after retention period</p>
+            </div>
+            <p style='color: #fde68a; font-size: 14px; margin-top: 15px;'>
+                ⚠️ By clicking "Accept", you agree to our data processing practices as outlined above.
+            </p>
+        </div>
+    """, unsafe_allow_html=True)
+    
+    col1, col2, col3 = st.columns([1, 1, 2])
+    
+    with col1:
+        if st.button("✓ Accept", use_container_width=True, type="primary"):
+            if record_user_consent(st.session_state.user['user_id'], 1):
+                log_action(st.session_state.user['user_id'],
+                          st.session_state.user['username'],
+                          st.session_state.user['role'],
+                          'CONSENT_ACCEPTED',
+                          'User accepted GDPR consent')
+                st.session_state.consent_given = True
+                st.success("✓ Thank you! Your consent has been recorded.")
+                st.rerun()
+    
+    with col2:
+        if st.button("❌ Decline", use_container_width=True):
+            record_user_consent(st.session_state.user['user_id'], 0)
+            log_action(st.session_state.user['user_id'],
+                      st.session_state.user['username'],
+                      st.session_state.user['role'],
+                      'CONSENT_DECLINED',
+                      'User declined GDPR consent')
+            st.error("❌ You must accept the consent to use this system.")
+            st.session_state.logged_in = False
+            st.session_state.user = None
+            st.rerun()
+
 # Logging Function (Integrity)
 def log_action(user_id, username, role, action, details=""):
     """Log user actions for audit trail"""
@@ -203,11 +442,12 @@ def admin_dashboard():
     st.markdown("### 👨‍💼 Admin Dashboard")
     st.markdown("**Full Access**: View raw data, anonymized data, audit logs, and system management")
     
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "📊 Patient Records", 
         "🔒 Anonymization", 
         "📋 Audit Logs", 
-        "📥 Data Export",
+        "📈 Activity Graphs",
+        "📅 Data Export",
         "⚙️ System Status"
     ])
     
@@ -314,6 +554,99 @@ def admin_dashboard():
                         
                 except Exception as e:
                     st.error(f"Error viewing anonymized data: {e}")
+        
+        st.markdown("---")
+        st.markdown("#### 🔐 Data Encryption Control (Reversible)")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            if st.button("🔐 Encrypt All Patient Data", use_container_width=True):
+                try:
+                    conn = get_db_connection()
+                    cursor = conn.cursor()
+                    
+                    cursor.execute("SELECT patient_id, name, contact, diagnosis FROM patients WHERE is_encrypted = 0")
+                    patients = cursor.fetchall()
+                    
+                    count = 0
+                    for patient in patients:
+                        patient_id = patient[0]
+                        name = patient[1]
+                        contact = patient[2]
+                        diagnosis = patient[3]
+                        
+                        encrypted_name = encrypt_data(name)
+                        encrypted_contact = encrypt_data(contact)
+                        encrypted_diagnosis = encrypt_data(diagnosis)
+                        
+                        if encrypted_name and encrypted_contact and encrypted_diagnosis:
+                            cursor.execute('''
+                                UPDATE patients 
+                                SET encrypted_name = ?,
+                                    encrypted_contact = ?,
+                                    encrypted_diagnosis = ?,
+                                    is_encrypted = 1,
+                                    last_modified = ?
+                                WHERE patient_id = ?
+                            ''', (encrypted_name, encrypted_contact, encrypted_diagnosis, datetime.now(), patient_id))
+                            count += 1
+                    
+                    conn.commit()
+                    conn.close()
+                    
+                    log_action(st.session_state.user['user_id'],
+                              st.session_state.user['username'],
+                              st.session_state.user['role'],
+                              'ENCRYPT_DATA',
+                              f'Encrypted {count} patient records')
+                    
+                    st.success(f"✓ Successfully encrypted {count} patient records!")
+                    st.rerun()
+                    
+                except Exception as e:
+                    st.error(f"Encryption error: {e}")
+        
+        with col2:
+            if st.button("🔓 View Decrypted Data", use_container_width=True):
+                try:
+                    conn = get_db_connection()
+                    cursor = conn.cursor()
+                    cursor.execute('''
+                        SELECT patient_id, encrypted_name, encrypted_contact, 
+                               encrypted_diagnosis, date_added
+                        FROM patients 
+                        WHERE is_encrypted = 1
+                        ORDER BY date_added DESC
+                    ''')
+                    
+                    encrypted_patients = cursor.fetchall()
+                    conn.close()
+                    
+                    if encrypted_patients:
+                        decrypted_data = []
+                        for patient in encrypted_patients:
+                            decrypted_data.append({
+                                'patient_id': patient[0],
+                                'name': decrypt_data(patient[1]),
+                                'contact': decrypt_data(patient[2]),
+                                'diagnosis': decrypt_data(patient[3]),
+                                'date_added': patient[4]
+                            })
+                        
+                        df_decrypted = pd.DataFrame(decrypted_data)
+                        st.dataframe(df_decrypted, use_container_width=True)
+                        
+                        log_action(st.session_state.user['user_id'],
+                                  st.session_state.user['username'],
+                                  st.session_state.user['role'],
+                                  'DECRYPT_DATA',
+                                  f'Decrypted and viewed {len(decrypted_data)} patient records')
+                    else:
+                        st.info("No encrypted data available. Click 'Encrypt All Patient Data' first.")
+                        
+                except Exception as e:
+                    st.error(f"Error viewing decrypted data: {e}")
     
     with tab3:
         st.markdown("#### 📋 Integrity Audit Logs")
@@ -368,7 +701,180 @@ def admin_dashboard():
             st.error(f"Error loading logs: {e}")
     
     with tab4:
-        st.markdown("#### 📥 Data Export & Backup")
+        st.markdown("#### 📈 Real-Time Activity Graphs")
+        
+        try:
+            conn = get_db_connection()
+            
+            # Get all logs
+            df_logs = pd.read_sql_query("""
+                SELECT 
+                    DATE(timestamp) as date,
+                    action,
+                    COUNT(*) as count
+                FROM logs
+                GROUP BY DATE(timestamp), action
+                ORDER BY date DESC
+            """, conn)
+            
+            if not df_logs.empty:
+                # Overall activity by day
+                st.markdown("##### 📅 Activity Over Time")
+                daily_activity = pd.read_sql_query("""
+                    SELECT 
+                        DATE(timestamp) as date,
+                        COUNT(*) as total_actions
+                    FROM logs
+                    GROUP BY DATE(timestamp)
+                    ORDER BY date
+                """, conn)
+                
+                if not daily_activity.empty:
+                    chart = alt.Chart(daily_activity).mark_line(point=True, color='#3b82f6').encode(
+                        x=alt.X('date:T', title='Date', axis=alt.Axis(format='%Y-%m-%d')),
+                        y=alt.Y('total_actions:Q', title='Total Actions'),
+                        tooltip=['date:T', 'total_actions:Q']
+                    ).properties(
+                        height=300,
+                        title='Daily Activity Trend'
+                    ).configure_view(
+                        strokeWidth=0
+                    ).configure_axis(
+                        labelColor='#e2e8f0',
+                        titleColor='#e2e8f0',
+                        gridColor='#334155'
+                    ).configure_title(
+                        color='#e2e8f0',
+                        fontSize=16
+                    )
+                    
+                    st.altair_chart(chart, use_container_width=True)
+                
+                # Actions breakdown
+                st.markdown("##### 📊 Actions Breakdown")
+                action_counts = pd.read_sql_query("""
+                    SELECT 
+                        action,
+                        COUNT(*) as count
+                    FROM logs
+                    GROUP BY action
+                    ORDER BY count DESC
+                """, conn)
+                
+                if not action_counts.empty:
+                    bar_chart = alt.Chart(action_counts).mark_bar(color='#8b5cf6').encode(
+                        x=alt.X('count:Q', title='Count'),
+                        y=alt.Y('action:N', title='Action Type', sort='-x'),
+                        tooltip=['action:N', 'count:Q'],
+                        color=alt.Color('count:Q', scale=alt.Scale(scheme='viridis'), legend=None)
+                    ).properties(
+                        height=400,
+                        title='Actions Distribution'
+                    ).configure_view(
+                        strokeWidth=0
+                    ).configure_axis(
+                        labelColor='#e2e8f0',
+                        titleColor='#e2e8f0',
+                        gridColor='#334155'
+                    ).configure_title(
+                        color='#e2e8f0',
+                        fontSize=16
+                    )
+                    
+                    st.altair_chart(bar_chart, use_container_width=True)
+                
+                # User activity comparison
+                st.markdown("##### 👥 User Activity Comparison")
+                user_activity = pd.read_sql_query("""
+                    SELECT 
+                        username,
+                        role,
+                        COUNT(*) as actions
+                    FROM logs
+                    WHERE username IS NOT NULL
+                    GROUP BY username, role
+                    ORDER BY actions DESC
+                """, conn)
+                
+                if not user_activity.empty:
+                    user_chart = alt.Chart(user_activity).mark_bar().encode(
+                        x=alt.X('actions:Q', title='Number of Actions'),
+                        y=alt.Y('username:N', title='Username', sort='-x'),
+                        color=alt.Color('role:N', scale=alt.Scale(scheme='category10')),
+                        tooltip=['username:N', 'role:N', 'actions:Q']
+                    ).properties(
+                        height=300,
+                        title='Activity by User'
+                    ).configure_view(
+                        strokeWidth=0
+                    ).configure_axis(
+                        labelColor='#e2e8f0',
+                        titleColor='#e2e8f0',
+                        gridColor='#334155'
+                    ).configure_title(
+                        color='#e2e8f0',
+                        fontSize=16
+                    ).configure_legend(
+                        labelColor='#e2e8f0',
+                        titleColor='#e2e8f0'
+                    )
+                    
+                    st.altair_chart(user_chart, use_container_width=True)
+                
+                # Recent 7 days trend
+                st.markdown("##### 🗓️ Last 7 Days Activity")
+                recent_activity = pd.read_sql_query("""
+                    SELECT 
+                        DATE(timestamp) as date,
+                        action,
+                        COUNT(*) as count
+                    FROM logs
+                    WHERE DATE(timestamp) >= DATE('now', '-7 days')
+                    GROUP BY DATE(timestamp), action
+                    ORDER BY date
+                """, conn)
+                
+                if not recent_activity.empty:
+                    stacked_chart = alt.Chart(recent_activity).mark_bar().encode(
+                        x=alt.X('date:T', title='Date', axis=alt.Axis(format='%m/%d')),
+                        y=alt.Y('count:Q', title='Actions'),
+                        color=alt.Color('action:N', scale=alt.Scale(scheme='tableau10')),
+                        tooltip=['date:T', 'action:N', 'count:Q']
+                    ).properties(
+                        height=300,
+                        title='7-Day Activity Breakdown'
+                    ).configure_view(
+                        strokeWidth=0
+                    ).configure_axis(
+                        labelColor='#e2e8f0',
+                        titleColor='#e2e8f0',
+                        gridColor='#334155'
+                    ).configure_title(
+                        color='#e2e8f0',
+                        fontSize=16
+                    ).configure_legend(
+                        labelColor='#e2e8f0',
+                        titleColor='#e2e8f0'
+                    )
+                    
+                    st.altair_chart(stacked_chart, use_container_width=True)
+                
+            else:
+                st.info("⚠️ No activity data available yet. Interact with the system to generate activity logs.")
+            
+            conn.close()
+            
+            log_action(st.session_state.user['user_id'],
+                      st.session_state.user['username'],
+                      st.session_state.user['role'],
+                      'VIEW_ACTIVITY_GRAPHS',
+                      'Viewed activity graphs dashboard')
+            
+        except Exception as e:
+            st.error(f"Error loading activity graphs: {e}")
+    
+    with tab5:
+        st.markdown("#### 📅 Data Export & Backup")
         
         col1, col2 = st.columns(2)
         
@@ -434,7 +940,7 @@ def admin_dashboard():
                 except Exception as e:
                     st.error(f"Export error: {e}")
     
-    with tab5:
+    with tab6:
         st.markdown("#### ⚙️ System Status & Availability")
         
         try:
@@ -475,6 +981,99 @@ def admin_dashboard():
             
         except Exception as e:
             st.error(f"⚠️ System Status Error: {e}")
+        
+        # Data Retention Policy Section
+        st.markdown("---")
+        st.markdown("##### 🗓️ Data Retention Policy (GDPR)")
+        
+        try:
+            settings = get_retention_settings()
+            
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.markdown("**Current Settings**")
+                st.metric("Retention Days", settings['retention_days'])
+                st.metric("Auto-Anonymize", "Enabled" if settings['auto_anonymize'] else "Disabled")
+                st.metric("Auto-Delete", "Enabled" if settings['auto_delete'] else "Disabled")
+            
+            with col2:
+                st.markdown("**Configure Policy**")
+                
+                with st.form("retention_form"):
+                    new_retention_days = st.number_input(
+                        "Retention Days",
+                        min_value=30,
+                        max_value=3650,
+                        value=settings['retention_days'],
+                        step=30,
+                        help="Number of days to retain patient data before action"
+                    )
+                    
+                    action_type = st.radio(
+                        "Action for old records:",
+                        ["Auto-Anonymize", "Auto-Delete", "None"],
+                        index=0 if settings['auto_anonymize'] else (1 if settings['auto_delete'] else 2)
+                    )
+                    
+                    submitted = st.form_submit_button("⚙️ Update Policy")
+                    
+                    if submitted:
+                        auto_anon = 1 if action_type == "Auto-Anonymize" else 0
+                        auto_del = 1 if action_type == "Auto-Delete" else 0
+                        
+                        if update_retention_settings(new_retention_days, auto_anon, auto_del):
+                            log_action(st.session_state.user['user_id'],
+                                      st.session_state.user['username'],
+                                      st.session_state.user['role'],
+                                      'UPDATE_RETENTION_POLICY',
+                                      f'Updated retention to {new_retention_days} days, action: {action_type}')
+                            st.success("✓ Retention policy updated!")
+                            st.rerun()
+            
+            st.markdown("---")
+            
+            # Manual application of retention policy
+            col1, col2, col3 = st.columns(3)
+            
+            with col1:
+                if st.button("🗑️ Apply Retention Policy Now", use_container_width=True):
+                    with st.spinner("Applying retention policy..."):
+                        result = apply_retention_policy()
+                        
+                        if result['action'] == 'deleted':
+                            st.success(f"✓ Deleted {result['count']} old records")
+                        elif result['action'] == 'anonymized':
+                            st.success(f"✓ Anonymized {result['count']} old records")
+                        elif result['action'] == 'none':
+                            st.info("ℹ️ No action configured or no old records found")
+                        
+                        log_action(st.session_state.user['user_id'],
+                                  st.session_state.user['username'],
+                                  st.session_state.user['role'],
+                                  'APPLY_RETENTION_POLICY',
+                                  f'{result["action"].title()} {result["count"]} records')
+            
+            with col2:
+                # Check for records that would be affected
+                if st.button("🔍 Check Affected Records", use_container_width=True):
+                    cutoff_date = datetime.now() - timedelta(days=settings['retention_days'])
+                    conn = get_db_connection()
+                    cursor = conn.cursor()
+                    cursor.execute('SELECT COUNT(*) FROM patients WHERE date_added < ?', (cutoff_date,))
+                    count = cursor.fetchone()[0]
+                    conn.close()
+                    
+                    if count > 0:
+                        st.warning(f"⚠️ {count} records older than {settings['retention_days']} days")
+                    else:
+                        st.success("✓ No records exceed retention period")
+            
+            with col3:
+                st.info(f"📊 Records older than **{settings['retention_days']} days** will be affected")
+                
+        except Exception as e:
+            st.error(f"Error managing retention policy: {e}")
 
 # Doctor Dashboard
 def doctor_dashboard():
@@ -630,6 +1229,16 @@ def main():
     if not st.session_state.logged_in:
         login_page()
     else:
+        # Check consent status
+        if 'consent_given' not in st.session_state:
+            st.session_state.consent_given = check_user_consent(st.session_state.user['user_id'])
+        
+        # Show consent banner if not given
+        if not st.session_state.consent_given:
+            st.markdown('<div class="main-header">🏥 Hospital Management System</div>', unsafe_allow_html=True)
+            show_consent_banner()
+            return
+        
         # Sidebar with user info
         with st.sidebar:
             st.markdown("### 👤 User Information")

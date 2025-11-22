@@ -6,6 +6,7 @@ Implements secure database structure for GDPR-compliant patient management
 import sqlite3
 from datetime import datetime
 import hashlib
+from cryptography.fernet import Fernet
 
 def hash_password(password):
     """Hash password using SHA-256 for secure storage"""
@@ -30,19 +31,68 @@ def initialize_database():
         )
     ''')
     
-    # Create patients table with both raw and anonymized data
+    # Create patients table with both raw and anonymized data + encrypted fields
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS patients (
             patient_id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             contact TEXT NOT NULL,
             diagnosis TEXT NOT NULL,
+            encrypted_name TEXT,
+            encrypted_contact TEXT,
+            encrypted_diagnosis TEXT,
             anonymized_name TEXT,
             anonymized_contact TEXT,
             anonymized_diagnosis TEXT,
             date_added TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             last_modified TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            is_anonymized INTEGER DEFAULT 0
+            is_anonymized INTEGER DEFAULT 0,
+            is_encrypted INTEGER DEFAULT 0
+        )
+    ''')
+    
+    # Create encryption_keys table to store Fernet encryption key
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS encryption_keys (
+            key_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            encryption_key TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            is_active INTEGER DEFAULT 1
+        )
+    ''')
+    
+    # Generate and store encryption key if not exists
+    cursor.execute('SELECT COUNT(*) FROM encryption_keys WHERE is_active = 1')
+    if cursor.fetchone()[0] == 0:
+        key = Fernet.generate_key().decode('utf-8')
+        cursor.execute('INSERT INTO encryption_keys (encryption_key) VALUES (?)', (key,))
+    
+    # Create retention_settings table for GDPR data retention
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS retention_settings (
+            setting_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            retention_days INTEGER DEFAULT 365,
+            auto_anonymize INTEGER DEFAULT 1,
+            auto_delete INTEGER DEFAULT 0,
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    # Insert default retention settings if not exists
+    cursor.execute('SELECT COUNT(*) FROM retention_settings')
+    if cursor.fetchone()[0] == 0:
+        cursor.execute('INSERT INTO retention_settings (retention_days, auto_anonymize) VALUES (365, 1)')
+    
+    # Create user_consent table for GDPR consent tracking
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS user_consent (
+            consent_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            consent_given INTEGER DEFAULT 0,
+            consent_timestamp TIMESTAMP,
+            consent_text TEXT,
+            ip_address TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
         )
     ''')
     
@@ -107,6 +157,9 @@ def reset_database():
     cursor.execute('DROP TABLE IF EXISTS users')
     cursor.execute('DROP TABLE IF EXISTS patients')
     cursor.execute('DROP TABLE IF EXISTS logs')
+    cursor.execute('DROP TABLE IF EXISTS encryption_keys')
+    cursor.execute('DROP TABLE IF EXISTS retention_settings')
+    cursor.execute('DROP TABLE IF EXISTS user_consent')
     
     conn.commit()
     conn.close()
